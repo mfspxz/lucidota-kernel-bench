@@ -1,0 +1,6 @@
+target/
+repos/
+tarballs/
+dl/
+__pycache__/
+*.pyc

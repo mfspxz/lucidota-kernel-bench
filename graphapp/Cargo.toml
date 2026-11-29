@@ -1,0 +1,20 @@
+[package]
+name = "graphapp"
+version = "0.1.0"
+edition = "2021"
+description = "CPU reference implementation of the RustGraph graph-as-app dataflow substrate (RE: RUSTGRAPH-RE.md)"
+license = "Apache-2.0"
+
+# Zero external dependencies by design: the substrate is a mechanism, not a
+# framework. SHA-256 is implemented in-crate (src/sha256.rs); parallelism is
+# std::thread scoped threads. A CUDA backend slots in behind the Backend
+# trait (src/backend.rs) without touching the semantic core.
+[dependencies]
+
+[[bin]]
+name = "graphapp-bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "sc-spike"
+path = "src/bin/sc_spike.rs"
