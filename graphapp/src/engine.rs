@@ -261,7 +261,16 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
     /// (counted on the destination's header and in `dropped_total`).
     fn deliver(&mut self, dst: u32, msg: A::Msg) -> bool {
         let d = dst as usize;
-        let header = &mut self.headers[d];
+        // KE003-WIRE Wave 1B (2026-12-04, from Lane D's prepared patch):
+        // an out-of-range destination is a counted drop, never an index
+        // panic. The governed seam (guardwire-graph injection) denies
+        // this case before reservation; this .get_mut() guard keeps
+        // direct Engine::inject callers fail-closed instead of crashing
+        // the host process (Lane 2 failure note 2: dst=5, exit 101).
+        let Some(header) = self.headers.get_mut(d) else {
+            self.dropped_total += 1;
+            return false;
+        };
         if header.pending() >= C as u64 {
             header.dropped_overflow += 1;
             self.dropped_total += 1;
@@ -269,8 +278,16 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
         }
         let slot = (header.head & header.mask as u64) as usize;
         header.head += 1;
-        self.mailboxes[d].put(slot, msg);
-        true
+        match self.mailboxes.get_mut(d) {
+            Some(mb) => {
+                mb.put(slot, msg);
+                true
+            }
+            None => {
+                self.dropped_total += 1;
+                false
+            }
+        }
     }
 
     /// Flush every outbox in sender-index order — the canonical,

@@ -667,3 +667,31 @@ fn p6_leaky_normalized_equals_redistributed_at_zero_drops() {
         "drops should degrade the equivalence: with-drops {d_drops:e} vs zero-drop {d_zero_hot:e}"
     );
 }
+
+// ---------------------------------------------------------------------
+// Wave 1B (2026-12-04) — direct Engine::inject to a nonexistent actor
+// is a counted drop, NEVER an index panic. Regression for Lane 2
+// failure note 2 (dispatcher exit 101, dst=5 on a 5-actor engine).
+// The governed seam denies this case first; this pins the engine's
+// own fail-closed behaviour for direct callers.
+// ---------------------------------------------------------------------
+
+#[test]
+fn wave1b_property_inject_out_of_range_never_panics() {
+    use graphapp::classes::Ping;
+    let mut eng = Engine::<_, _, 8>::new(Counter { n: 2 }, SequentialBackend, 2, |_| {
+        CounterState::default()
+    });
+    let mut dsts: Vec<u32> = (2..=64).collect();
+    dsts.extend([1_000, 65_535, u32::MAX - 1, u32::MAX]);
+    for dst in dsts {
+        assert!(
+            !eng.inject(dst, Ping(7)),
+            "dst={dst} must be a counted drop, not a delivery or a panic"
+        );
+    }
+    // Engine is unharmed and still delivers to real actors.
+    assert!(eng.inject(0, Ping(7)));
+    eng.tick();
+    assert_eq!(eng.states()[0].count, 1);
+}
