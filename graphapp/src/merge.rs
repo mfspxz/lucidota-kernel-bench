@@ -2581,3 +2581,254 @@ pub fn application_message(p: &MergeProposal) -> Option<ScMsg> {
         _ => None,
     }
 }
+
+// ---------------------------------------------------------------------
+// Kernel-law export (feature `governed`; WIRING-DESIGN §2)
+//
+// The Governor's decision records adopt the ref-guards kernel's law
+// for export: the claims state law (`ref_guards::claims`) governs
+// what a sealed decision may assert and whether it can ever promote,
+// and the records chain law (`ref_guards::records`) governs the
+// exported chain — §56 admission (required fields + allowlist),
+// seal, and verification. This is transcription, not translation:
+// every field of the `DecisionRecord` is copied verbatim (digests as
+// the lowercase hex this crate already prints), and the kernel chain
+// then commits to the sequence. Nothing here is called from the
+// substrate or from selection; export is a read-only projection of
+// already-sealed records, so no journal digest, decision digest, or
+// selection outcome can change with the feature on or off.
+// ---------------------------------------------------------------------
+
+#[cfg(feature = "governed")]
+pub mod kernel_export {
+    use super::{DecisionRecord, Governor, MergeJournal, Verdict};
+    use crate::sha256::sha256;
+    use crate::util::hex32;
+    use ref_guards::claims::{Claim, ClaimError, ClaimState, EvidenceVerdict};
+    use serde_json::{json, Map, Value};
+
+    /// The record kind tag every exported decision carries (§56).
+    pub const DECISION_KIND: &str = "decision";
+    /// Fields an exported decision must carry, non-empty (§56 admission).
+    pub const DECISION_REQUIRED: &[&str] = &[
+        "kind", "proposal_id", "tick", "verdict", "policy_digest", "decision_digest",
+    ];
+    /// Every field an exported decision may carry — the allowlist.
+    /// Anything else is rejected at admission, since unknown fields
+    /// can smuggle semantics into a governing record.
+    pub const DECISION_ALLOWED: &[&str] = &[
+        "kind", "proposal_id", "tick", "verdict", "reject_reason", "reject_rule",
+        "blocked_by", "rebase_onto", "superseded_by", "conflicts_count",
+        "conflicts_digest", "preference_fired", "displaced", "policy_digest",
+        "parent", "grant_checked", "decision_digest", "prev_hash", "hash",
+    ];
+
+    fn opt_hex(d: &Option<[u8; 32]>) -> Value {
+        match d {
+            Some(d) => json!(hex32(d)),
+            None => Value::Null,
+        }
+    }
+
+    /// Transcribe one sealed decision into an (unsealed) kernel
+    /// record. The record's `decision_digest` is the Governor's own
+    /// seal digest of the source record — the transcription names
+    /// exactly the record it transcribes.
+    pub fn decision_record(d: &DecisionRecord) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("kind".into(), json!(DECISION_KIND));
+        m.insert("proposal_id".into(), json!(hex32(&d.proposal_id)));
+        m.insert("tick".into(), json!(d.tick));
+        match &d.verdict {
+            Verdict::Accept => {
+                m.insert("verdict".into(), json!("Accept"));
+            }
+            Verdict::Reject { reason, rule } => {
+                m.insert("verdict".into(), json!("Reject"));
+                m.insert("reject_reason".into(), json!(reason));
+                m.insert("reject_rule".into(), json!(rule));
+            }
+            Verdict::Blocked { by } => {
+                m.insert("verdict".into(), json!("Blocked"));
+                m.insert(
+                    "blocked_by".into(),
+                    Value::Array(by.iter().map(|d| json!(hex32(d))).collect()),
+                );
+            }
+            Verdict::NeedsRebase { onto } => {
+                m.insert("verdict".into(), json!("NeedsRebase"));
+                m.insert("rebase_onto".into(), json!(onto));
+            }
+            Verdict::Superseded { by } => {
+                m.insert("verdict".into(), json!("Superseded"));
+                m.insert("superseded_by".into(), json!(hex32(by)));
+            }
+        }
+        // Conflicts are committed by count + the SHA-256 of their
+        // canonical encodings (the same bytes the seal commits to).
+        let mut cbuf = Vec::new();
+        for c in &d.conflicts {
+            c.encode(&mut cbuf);
+        }
+        m.insert("conflicts_count".into(), json!(d.conflicts.len() as u64));
+        m.insert("conflicts_digest".into(), json!(hex32(&sha256(&cbuf))));
+        m.insert(
+            "preference_fired".into(),
+            match d.preference_fired {
+                None => Value::Null,
+                Some(k) => json!(format!("{k:?}")),
+            },
+        );
+        m.insert("displaced".into(), opt_hex(&d.displaced));
+        m.insert("policy_digest".into(), json!(hex32(&d.policy_digest)));
+        m.insert("parent".into(), opt_hex(&d.parent));
+        m.insert("grant_checked".into(), opt_hex(&d.grant_checked));
+        m.insert("decision_digest".into(), json!(hex32(&d.digest)));
+        m
+    }
+
+    /// Export a journal's whole decision chain under the kernel's
+    /// records law: each record is admitted (§56), sealed onto the
+    /// running head, and the finished chain is verified before it
+    /// leaves — an export that does not verify is an error, never a
+    /// partial result. This is the form Proof Ledger ingestion
+    /// (WIRING-DESIGN §3) consumes: a transcription of an
+    /// already-canonical chain, not a translation between formats.
+    pub fn export_decision_chain(
+        journal: &MergeJournal,
+    ) -> Result<Vec<Map<String, Value>>, String> {
+        let mut out: Vec<Map<String, Value>> = Vec::new();
+        let mut head: Option<String> = None;
+        for d in journal.decisions() {
+            let m = decision_record(d);
+            ref_guards::records::validate_record(
+                DECISION_KIND,
+                &m,
+                DECISION_REQUIRED,
+                DECISION_ALLOWED,
+            )?;
+            let sealed = ref_guards::records::seal(m, head.as_deref());
+            head = sealed
+                .get("hash")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            out.push(sealed);
+        }
+        ref_guards::records::verify_chain(&out)?;
+        Ok(out)
+    }
+
+    /// Verify an exported decision chain under the kernel's records
+    /// law: §56 admission per record, then chain verification.
+    /// Returns the number of records verified.
+    pub fn verify_decision_chain(entries: &[Map<String, Value>]) -> Result<usize, String> {
+        for e in entries {
+            ref_guards::records::validate_record(
+                DECISION_KIND,
+                e,
+                DECISION_REQUIRED,
+                DECISION_ALLOWED,
+            )?;
+        }
+        ref_guards::records::verify_chain(entries)
+    }
+
+    /// The claim a sealed decision asserts, under the kernel's
+    /// claims state law. The claim asserts the *decision outcome*
+    /// (a fact the decision record itself attests), never the
+    /// proposal's merit. Its provenance is the receipts the outcome
+    /// rests on: the decision's own seal digest, the policy digest
+    /// the selection ran under, and the grant the PERMISSION-01
+    /// gate checked, when one was recorded. Kernel construction law
+    /// applies unchanged: a claim with no provenance cannot be
+    /// constructed, and state transitions follow the kernel's rules —
+    /// an accepted decision is a promotable `Claim`; a rejected,
+    /// blocked, or rebased outcome is an `Observation` (attested
+    /// fact, promotable only as the fact it is); a superseded
+    /// proposal's claim is constructed and then defeated in place,
+    /// landing in `SupersededByBypass`, from which it can never
+    /// promote again.
+    /// The single-record door: a superseded decision's claim is
+    /// defeated under the kernel's K14 law, which requires the
+    /// superseding reference to resolve Proven. Here the resolver
+    /// resolves exactly the digest the sealed decision record itself
+    /// attests (`by`), on the trust basis named in the claim's
+    /// provenance (`decision:{digest}`): the Governor's sealed journal
+    /// is the attesting party, not the exporter. Chain-level
+    /// verification — the superseding proposal must itself carry a
+    /// decision in the same journal — is [`decision_claims`]' door.
+    pub fn decision_claim(d: &DecisionRecord) -> Result<Claim, ClaimError> {
+        decision_claim_with(d, &|entry| match &d.verdict {
+            Verdict::Superseded { by } if entry == hex32(by) => EvidenceVerdict::Proven,
+            _ => EvidenceVerdict::Unknown,
+        })
+    }
+
+    fn decision_claim_with(
+        d: &DecisionRecord,
+        resolve: &dyn Fn(&str) -> EvidenceVerdict,
+    ) -> Result<Claim, ClaimError> {
+        let mut provenance = vec![
+            format!("decision:{}", hex32(&d.digest)),
+            format!("policy:{}", hex32(&d.policy_digest)),
+        ];
+        if let Some(g) = &d.grant_checked {
+            provenance.push(format!("grant:{}", hex32(g)));
+        }
+        let verdict_name = match &d.verdict {
+            Verdict::Accept => "Accept",
+            Verdict::Reject { .. } => "Reject",
+            Verdict::Blocked { .. } => "Blocked",
+            Verdict::NeedsRebase { .. } => "NeedsRebase",
+            Verdict::Superseded { .. } => "Superseded",
+        };
+        let text = format!(
+            "governor decision at tick {}: proposal {} — {}",
+            d.tick,
+            hex32(&d.proposal_id),
+            verdict_name
+        );
+        match &d.verdict {
+            Verdict::Superseded { by } => {
+                let mut c = Claim::new(ClaimState::Claim, text, provenance, None)?;
+                c.supersede(hex32(by), resolve)?;
+                Ok(c)
+            }
+            Verdict::Accept => Claim::new(ClaimState::Claim, text, provenance, None),
+            _ => Claim::new(ClaimState::Observation, text, provenance, None),
+        }
+    }
+
+    /// The claims of a journal's whole decision chain, in seal order.
+    /// The chain door is stricter than the single-record door (K14):
+    /// a superseding reference resolves Proven only if the
+    /// superseding proposal itself carries a decision in this
+    /// journal — a defeat attributed to a proposal the journal never
+    /// decided is refused, not exported.
+    pub fn decision_claims(journal: &MergeJournal) -> Result<Vec<Claim>, ClaimError> {
+        let decided: std::collections::BTreeSet<String> =
+            journal.decisions().iter().map(|d| hex32(&d.proposal_id)).collect();
+        let resolve = |entry: &str| {
+            if decided.contains(entry) {
+                EvidenceVerdict::Proven
+            } else {
+                EvidenceVerdict::Unknown
+            }
+        };
+        journal.decisions().iter().map(|d| decision_claim_with(d, &resolve)).collect()
+    }
+
+    impl Governor {
+        /// This governor's decision chain exported under the
+        /// kernel's records law (see [`export_decision_chain`]).
+        pub fn kernel_decision_chain(&self) -> Result<Vec<Map<String, Value>>, String> {
+            export_decision_chain(self.journal())
+        }
+
+        /// The claims this governor's decisions assert, under the
+        /// kernel's claims law (see [`decision_claim`]).
+        pub fn kernel_decision_claims(&self) -> Result<Vec<Claim>, ClaimError> {
+            decision_claims(self.journal())
+        }
+    }
+}

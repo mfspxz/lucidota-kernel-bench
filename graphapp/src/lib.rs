@@ -56,6 +56,8 @@ pub use merge::{
     MergeKind, MergeProposal, NodeSnapshot, PermissionClass, PreferenceKey, ProposalPayload,
     PropositionContext, Verdict, CyclePolicy, HOST_PROPOSER,
 };
+#[cfg(feature = "governed")]
+pub use merge::kernel_export;
 pub use selfcorrect::{CorrectionReport, ScGraph, ScMsg, ScState, SelfCorrect};
 pub use hlc::Hlc;
 pub use journal::{
