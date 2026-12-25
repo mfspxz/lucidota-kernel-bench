@@ -2707,7 +2707,8 @@ pub mod kernel_export {
                 DECISION_REQUIRED,
                 DECISION_ALLOWED,
             )?;
-            let sealed = ref_guards::records::seal(m, head.as_deref());
+            // ref-guards seal is fallible (canonical_hash): propagate, never unwrap.
+            let sealed = ref_guards::records::seal(m, head.as_deref())?;
             head = sealed
                 .get("hash")
                 .and_then(|v| v.as_str())
