@@ -35,3 +35,10 @@ path = "src/bin/sc_spike.rs"
 [[bin]]
 name = "digest-probe"
 path = "src/bin/digest_probe.rs"
+
+# Production composition root (rows 56-60): governed-only, so the
+# default build's dependency tree stays empty.
+[[bin]]
+name = "graphapp-host"
+path = "src/bin/graphapp_host.rs"
+required-features = ["governed"]

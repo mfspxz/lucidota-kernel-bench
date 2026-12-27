@@ -40,6 +40,10 @@
 
 pub mod backend;
 pub mod classes;
+/// Composition-root command dispatch (`graphapp-host call|serve`);
+/// governed-only so the default build stays dependency-free.
+#[cfg(feature = "governed")]
+pub mod command;
 pub mod engine;
 pub mod hlc;
 pub mod journal;
